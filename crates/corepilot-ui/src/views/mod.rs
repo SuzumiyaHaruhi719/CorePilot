@@ -1,0 +1,17 @@
+pub mod control_nexus;
+pub mod hardware_bay;
+pub mod hw_cpu;
+pub mod hw_fans;
+pub mod hw_gpu;
+pub mod hw_smu;
+pub mod nexus_perf;
+mod nexus_perf_stage;
+pub mod nexus_procs;
+pub mod nexus_reports;
+pub mod nexus_services;
+pub mod proto_optimize;
+pub mod proto_osd;
+pub mod proto_settings;
+pub mod protocols_overlay;
+pub mod storage_topo;
+pub mod updater_modal;

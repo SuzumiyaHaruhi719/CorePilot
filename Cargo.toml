@@ -1,0 +1,126 @@
+[workspace]
+members = [
+    "crates/corepilot-osd-ipc",
+    "crates/corepilot-core",
+    "crates/corepilot-theme",
+    "crates/corepilot-ui",
+    "crates/corepilot-overlay",
+]
+# Keep the injected C/MinHook overlay DLL out of default inner-loop builds;
+# build explicitly with: cargo build -p corepilot-overlay --release
+default-members = [
+    "crates/corepilot-osd-ipc",
+    "crates/corepilot-core",
+    "crates/corepilot-theme",
+    "crates/corepilot-ui",
+]
+resolver = "2"
+# Patched third-party source (see [patch.crates-io]); not ours to lint or test.
+exclude = ["vendor"]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2021"
+authors = ["CorePilot"]
+license = "MIT"
+
+[workspace.dependencies]
+corepilot-osd-ipc = { path = "crates/corepilot-osd-ipc" }
+corepilot-core = { path = "crates/corepilot-core" }
+corepilot-theme = { path = "crates/corepilot-theme" }
+gpui-kit = { version = "0.10.0", features = ["gpui-fast"] }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+parking_lot = "0.12"
+dashmap = "6"
+once_cell = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+async-channel = "2"
+smol = "2"
+smallvec = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+uuid = { version = "1", features = ["v4"] }
+semver = "1"
+minisign-verify = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sysinfo = "0.39.3"
+nvml-wrapper = "0.12"
+nvapi = "0.1.4"
+ferrisetw = "1"
+png = "0.17"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+rfd = "0.15"
+raw-window-handle = "0.6"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_System_Services",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Ioctl",
+    "Win32_System_IO",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_EventLog",
+] }
+
+# gpui-fast-windows 0.1.17 with four changes to its frame clock and message loop (AGENTS.md lists
+# them; each is marked `CorePilot:` in the source). Unpatched, a frame the UI thread reaches 2.5 ms
+# late is skipped on a 165 Hz display, and input queued ahead of a frame makes it that late. Drop
+# this once upstream paces its VSync worker and paints ahead of queued input.
+[patch.crates-io]
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
+
+[profile.dev]
+debug = "limited"
+split-debuginfo = "unpacked"
+
+# Optimize GPUI / layout / text / SVG crates in dev builds so UI runs at native 144Hz+ even in debug.
+[profile.dev.package]
+gpui-pre = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
+gpui-pre-platform = { opt-level = 3 }
+gpui-component = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-kit = { opt-level = 3 }
+gpui-kit-assets = { opt-level = 3 }
+taffy = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
+resvg = { opt-level = 3 }
+smol = { opt-level = 3 }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1

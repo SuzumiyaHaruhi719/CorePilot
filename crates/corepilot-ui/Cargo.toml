@@ -1,0 +1,33 @@
+[package]
+name = "corepilot-ui"
+version.workspace = true
+edition.workspace = true
+default-run = "corepilot"
+
+[[bin]]
+name = "corepilot"
+path = "src/main.rs"
+
+[dependencies]
+corepilot-core.workspace = true
+corepilot-theme.workspace = true
+corepilot-osd-ipc.workspace = true
+gpui-kit.workspace = true
+# Same crate gpui-kit already resolves, named here only to switch on its frame profiler
+# (per-frame draw / present timings) for shell/frame_probe.rs.
+gpui-fast = { version = "0.1.17", features = ["profiler"] }
+anyhow.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+async-channel.workspace = true
+smallvec.workspace = true
+image = { version = "0.25", default-features = false }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+raw-window-handle.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+winres = "0.1"

@@ -1,26 +1,18 @@
 # Logs
 logs
 *.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
-
-# rust build
-src-tauri/target/
+# Rust build output
+target/
 
 # .NET sensor sidecar build output (the published exe in binaries/ is tracked)
-src-tauri/sensord/bin/
-src-tauri/sensord/obj/
+sensord/bin/
+sensord/obj/
 
 # screenshots / scratch
 .shots/
+.tmp/
+.playwright-mcp/
 
 # branding render intermediates (keep .svg sources + final .gif/.png)
 branding/frames/
@@ -38,19 +30,12 @@ branding/.*
 *.sln
 *.sw?
 
-# Claude Code local agent data
+# Local agent data
 .claude/
 
-# Updater signing material + generated release manifest. The PRIVATE key must
-# never land in the repo — anyone holding it can sign an update that CorePilot
-# will install and run elevated. It lives at ~/.tauri/corepilot.key; only the
-# public half belongs in tauri.conf.json.
+# Updater signing material + generated release artifacts
 *.key
 latest.json
 release/
-
-# local scratch (symbol cache, build helper, build output)
-.tmp/
+binaries/*.old-*.exe
 .build_lowprio.bat
-src-tauri/binaries/*.old-*.exe
-.playwright-mcp/
