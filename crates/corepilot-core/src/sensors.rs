@@ -10,8 +10,11 @@
 //! Fields that require a hardware sensor driver (CPU/GPU power and temperature)
 //! are supplied by the `sensord` sidecar (LibreHardwareMonitor), spawned once on
 //! the first `sample()` and read on a background thread. If the sidecar is
-//! missing or fails to start, those four fields stay `None`. Any data source
-//! that fails to initialize or read is left `None` and never fabricated.
+//! missing or fails to start, those four fields stay `None`, except CPU package
+//! power / temperature, which then come from Windows' own counters where it has
+//! them (`cpu_fallback`; never on a machine where the sidecar delivers them).
+//! Any data source that fails to initialize or read is left `None` and never
+//! fabricated.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -133,7 +136,8 @@ pub(crate) fn ingest(json: &serde_json::Value) {
             ..readings
         };
     }
-    if let Some(cs) = parse_cpu_sensors(json) {
+    crate::cpu_fallback::note_sidecar_line(json);
+    if let Some(cs) = deep_cpu_sensors(json) {
         let mut slot = CPU_SENSORS.lock();
         if cs.is_empty() {
             if !slot.is_empty() {
@@ -222,6 +226,20 @@ fn parse_cpu_sensors(json: &serde_json::Value) -> Option<Vec<CpuSensor>> {
         out.push(CpuSensor { name, kind, value });
     }
     Some(out)
+}
+
+/// The deep CPU sensors of one sidecar line. A line from LibreHardwareMonitor
+/// without ring-0 access (no PawnIO driver: package power AND Tctl exactly 0)
+/// keeps only its loads, which come from Windows; its clocks, VIDs, rail
+/// voltages, powers and temperatures are placeholders (0, or a fixed 1.55 V),
+/// and are shown as missing rather than as readings. Any other line is
+/// returned exactly as parsed.
+fn deep_cpu_sensors(json: &serde_json::Value) -> Option<Vec<CpuSensor>> {
+    let mut sensors = parse_cpu_sensors(json)?;
+    if crate::cpu_fallback::line_without_driver(json) {
+        sensors.retain(|s| s.kind == "Load");
+    }
+    Some(sensors)
 }
 
 /// Latest deep CPU sensors parsed from the sidecar (O(1) `Arc` clone).
@@ -648,6 +666,76 @@ pub fn sample() -> SensorSample {
         out.gpu_pct = nvml_util.or(pdh_gpu_pct);
     }
 
+    // Only where sensord has never delivered CPU package power / temperature
+    // this session (it cannot start, or runs without its driver): Windows' own
+    // Energy Meter and ACPI thermal zone. A no-op wherever sensord works.
+    crate::cpu_fallback::apply(&mut out.cpu_power, &mut out.cpu_temp);
+
     out.cpu_sensors = cpu_sensors_arc();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_line(text: &str) -> serde_json::Value {
+        serde_json::from_str(text.lines().next().unwrap()).unwrap()
+    }
+
+    fn as_tuples(v: &[CpuSensor]) -> Vec<(String, String, Option<f32>)> {
+        v.iter()
+            .map(|s| (s.name.clone(), s.kind.clone(), s.value))
+            .collect()
+    }
+
+    #[test]
+    fn deep_sensors_of_a_working_sidecar_are_passed_through_unchanged() {
+        let json = first_line(include_str!("testdata/sensord_desktop_9950x3d.jsonl"));
+        let parsed = parse_cpu_sensors(&json).unwrap();
+        let deep = deep_cpu_sensors(&json).unwrap();
+        assert!(parsed.len() > 100);
+        assert_eq!(as_tuples(&deep), as_tuples(&parsed));
+    }
+
+    #[test]
+    fn deep_sensors_without_the_driver_keep_only_windows_loads() {
+        let json = first_line(include_str!("testdata/sensord_laptop_hx370_no_pawnio.jsonl"));
+        let parsed = parse_cpu_sensors(&json).unwrap();
+        assert!(parsed.iter().any(|s| s.kind == "Voltage" && s.value == Some(1.55)));
+        let deep = deep_cpu_sensors(&json).unwrap();
+        assert!(!deep.is_empty());
+        assert!(deep.iter().all(|s| s.kind == "Load"));
+        assert_eq!(
+            deep.len(),
+            parsed.iter().filter(|s| s.kind == "Load").count()
+        );
+    }
+
+    /// The whole `sample()` path on this machine, sensord included. Copy
+    /// `binaries/sensord-x86_64-pc-windows-msvc.exe` to the test binary's folder
+    /// as `sensord.exe` first, or leave it out for the "sensord cannot start" path:
+    /// `cargo test -p corepilot-core --lib sensors::tests::live_sample -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_sample() {
+        for tick in 0..12 {
+            let s = sample();
+            println!(
+                "t={:>4.1}s sensord pid {:?}, start failures {}: CPU {:?} W {:?} °C | \
+                 GPU {:?} W {:?} °C | CPU clock {:?} MHz | deep sensors {}",
+                tick as f32 * 1.5,
+                crate::sidecar::pid(),
+                crate::sidecar::start_failures(),
+                s.cpu_power,
+                s.cpu_temp,
+                s.gpu_power,
+                s.gpu_temp,
+                s.cpu_clock.map(f64::round),
+                s.cpu_sensors.len(),
+            );
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        crate::sidecar::graceful_stop(Duration::from_secs(3));
+    }
 }

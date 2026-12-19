@@ -124,6 +124,15 @@ static FULL_WARNED_AT: AtomicU64 = AtomicU64::new(0);
 static REOPEN_STATE: Lazy<Mutex<(u64, Instant)>> = Lazy::new(|| Mutex::new((0, Instant::now())));
 /// PID of the live process (0 = none), readable without the lock.
 static PID: AtomicU32 = AtomicU32::new(0);
+/// Lock-free mirror of `Shared::failures` (consecutive failed starts), read by
+/// `cpu_fallback` from the sampler thread.
+static START_FAILURES: AtomicU32 = AtomicU32::new(0);
+
+/// Consecutive failed starts (spawn errors or exits within [`HEALTHY_RUN`]);
+/// 0 after any healthy run.
+pub(crate) fn start_failures() -> u32 {
+    START_FAILURES.load(Ordering::Relaxed)
+}
 
 /// PID of the running sensord sidecar, if one is alive.
 pub fn pid() -> Option<u32> {
@@ -324,8 +333,10 @@ fn spawn() -> Result<(), String> {
         .spawn(move || {
             reader_loop(stdout);
             // stdout closed → the process is exiting. Reap it for the verdict.
-            let clean = child.wait().map(|s| s.success()).unwrap_or(false);
-            on_exit(generation, clean, started.elapsed());
+            let status = child.wait();
+            let clean = status.as_ref().map(|s| s.success()).unwrap_or(false);
+            let code = status.ok().and_then(|s| s.code());
+            on_exit(generation, clean, started.elapsed(), code);
         });
     if reader.is_err() {
         let mut sh = SHARED.lock();
@@ -386,8 +397,9 @@ fn reader_loop(stdout: std::process::ChildStdout) {
 }
 
 /// The process of `generation` exited (`clean` = exit code 0, i.e. sensord ran
-/// its own fan reset on the way out).
-fn on_exit(generation: u64, clean: bool, lived: Duration) {
+/// its own fan reset on the way out; `code` = its exit code, only used to name
+/// why a start failed).
+fn on_exit(generation: u64, clean: bool, lived: Duration, code: Option<i32>) {
     crate::sensors::sidecar_gone();
     crate::fan::sidecar_gone(clean);
     crate::smu::sidecar_gone();
@@ -403,10 +415,11 @@ fn on_exit(generation: u64, clean: bool, lived: Duration) {
     }
     sh.state = State::Dead;
     if lived < HEALTHY_RUN {
-        note_failure(&mut sh, &format!("exited after {} ms", lived.as_millis()));
+        note_failure(&mut sh, &early_exit_reason(lived, code));
     } else {
         sh.backoff = BACKOFF_MIN;
         sh.failures = 0;
+        START_FAILURES.store(0, Ordering::Relaxed);
         sh.next_spawn_at = None;
         if !clean {
             tracing::warn!(
@@ -417,8 +430,29 @@ fn on_exit(generation: u64, clean: bool, lived: Duration) {
     }
 }
 
+/// The .NET apphost's own exit codes for "no usable runtime": hostfxr not found
+/// (no .NET install at all, 0x80008083) and the framework version missing
+/// (0x80008096). sensord is framework-dependent on .NET 8 and its stderr is
+/// discarded, so without this the failure was silent.
+const DOTNET_HOST_MISSING: u32 = 0x8000_8083;
+const DOTNET_FRAMEWORK_MISSING: u32 = 0x8000_8096;
+
+/// Why a sidecar that died young failed, for the failure log line.
+fn early_exit_reason(lived: Duration, code: Option<i32>) -> String {
+    let mut why = format!("exited after {} ms", lived.as_millis());
+    if let Some(code) = code {
+        let code = code as u32;
+        why.push_str(&format!(", exit code {code:#010x}"));
+        if code == DOTNET_HOST_MISSING || code == DOTNET_FRAMEWORK_MISSING {
+            why.push_str(": the .NET 8 runtime (x64) is not installed");
+        }
+    }
+    why
+}
+
 fn note_failure(sh: &mut Shared, why: &str) {
     sh.failures += 1;
+    START_FAILURES.store(sh.failures, Ordering::Relaxed);
     let delay = sh.backoff;
     sh.next_spawn_at = Some(Instant::now() + delay);
     sh.backoff = (sh.backoff * 2).min(BACKOFF_MAX);
@@ -553,6 +587,22 @@ mod tests {
         assert!(delays.windows(2).all(|w| w[1] >= w[0]));
         assert!(sh.next_spawn_at.is_some());
         assert_eq!(sh.failures, 12);
+    }
+
+    #[test]
+    fn an_early_exit_names_its_code_and_a_missing_dotnet_runtime() {
+        let ms = Duration::from_millis(40);
+        assert_eq!(early_exit_reason(ms, None), "exited after 40 ms");
+        assert_eq!(
+            early_exit_reason(ms, Some(1)),
+            "exited after 40 ms, exit code 0x00000001"
+        );
+        // What the shipped sensord.exe returns on a machine without .NET.
+        assert_eq!(
+            early_exit_reason(ms, Some(-2147450749)),
+            "exited after 40 ms, exit code 0x80008083: the .NET 8 runtime (x64) is not installed"
+        );
+        assert!(early_exit_reason(ms, Some(0x8000_8096_u32 as i32)).ends_with("not installed"));
     }
 
     /// Real round trip against the shipped sensord: spawn, first lines, an SMU

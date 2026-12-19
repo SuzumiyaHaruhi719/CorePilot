@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 pub mod affinity;
 pub mod automation;
 pub mod compositor_health;
+mod cpu_fallback;
 pub mod debug_log;
 pub mod desktop_osd;
 pub mod disk_scan;
