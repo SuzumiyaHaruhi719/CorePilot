@@ -535,16 +535,25 @@ fn demand_fresh(stamp: u64, now: u64) -> bool {
     stamp != 0 && now.saturating_sub(stamp) <= 3_000
 }
 
-/// Three cheap NVML calls — the trimmed body behind [`gpu_temp_power`] and
-/// [`gpu_light_telemetry`].
+/// Four cheap NVML calls (temperature, energy, power, utilization) — the
+/// trimmed body behind [`gpu_temp_power`] and [`gpu_light_telemetry`].
 fn read_temp_power() -> GpuLight {
-    with_device(|device| GpuLight {
-        temp_c: device
-            .temperature(TemperatureSensor::Gpu)
-            .ok()
-            .map(|t| t as f32),
-        power_w: device.power_usage().ok().map(|mw| mw_to_w(mw) as f32),
-        util_gpu: device.utilization_rates().ok().map(|u| u.gpu as f32),
+    with_device(|device| {
+        let power_range = static_info(device).power_range;
+        let energy_w = energy_power_w(device);
+        GpuLight {
+            temp_c: device
+                .temperature(TemperatureSensor::Gpu)
+                .ok()
+                .map(|t| t as f32),
+            power_w: device
+                .power_usage()
+                .ok()
+                .map(|mw| board_power_w(mw_to_w(mw), energy_w))
+                .filter(|&w| plausible_power_w(w, &power_range))
+                .map(|w| w as f32),
+            util_gpu: device.utilization_rates().ok().map(|u| u.gpu as f32),
+        }
     })
     .unwrap_or_default()
 }
@@ -674,6 +683,109 @@ pub fn gpu_temp_power_cached() -> (Option<f32>, Option<f32>) {
     (t, p)
 }
 
+/// Highest graphics clock (MHz) a reading may show before it is taken for a
+/// driver fault rather than a clock: the rated maximum (`max_clock_info`),
+/// raised by the largest positive V/F offset in effect, plus a sixteenth of the
+/// maximum for boost-table slack. `None` (no ceiling) when the maximum is unknown.
+///
+/// Driver 610.91 on an RTX 5080 Laptop GPU (rated 3090 MHz) returns graphics
+/// clocks like 5565, 22679 or 36097 MHz while the GPU sits in P4 at 0 % load;
+/// shown as they came, the core clock read like a memory clock.
+fn core_clock_ceiling(max_mhz: u32, offset_mhz: i32) -> Option<u32> {
+    (max_mhz > 0).then(|| max_mhz + offset_mhz.max(0).unsigned_abs() + max_mhz / 16)
+}
+
+/// `mhz` when it is at or under `ceiling`, else 0, which every consumer shows
+/// as unavailable.
+fn plausible_clock(mhz: u32, ceiling: Option<u32>) -> u32 {
+    match ceiling {
+        Some(c) if mhz > c => {
+            note_implausible(Implausible::Clock, f64::from(mhz), f64::from(c));
+            0
+        }
+        _ => mhz,
+    }
+}
+
+/// Whether a board power reading can be real: at most one and a half times the
+/// highest power limit the board accepts. The same driver reports 340–540 W,
+/// slowly falling, for the idle 130 W laptop GPU. With no known limit, any
+/// reading passes.
+fn plausible_power_w(w: f64, power_range: &Result<(f64, f64), bool>) -> bool {
+    match power_range {
+        Ok((_, max)) if *max > 0.0 && w > max * 1.5 => {
+            note_implausible(Implausible::Power, w, max * 1.5);
+            false
+        }
+        _ => true,
+    }
+}
+
+/// The previous total-energy reading (mJ) and when it was taken.
+static ENERGY_PREV: Lazy<Mutex<Option<(u64, Instant)>>> = Lazy::new(|| Mutex::new(None));
+
+/// Average board power (W) since the previous call, from NVML's total-energy
+/// counter. `None` on the first call, when the calls are under 0.2 s or over
+/// 5 s apart (an average over a parked worker's gap says nothing about now),
+/// or when the counter is unsupported or went backwards.
+fn energy_power_w(device: &Device) -> Option<f64> {
+    let now = Instant::now();
+    let mj = device.total_energy_consumption().ok()?;
+    let (mj0, t0) = ENERGY_PREV.lock().replace((mj, now))?;
+    let dt = now.duration_since(t0).as_secs_f64();
+    if !(0.2..=5.0).contains(&dt) || mj < mj0 {
+        return None;
+    }
+    Some((mj - mj0) as f64 / 1000.0 / dt)
+}
+
+/// The board power to show: NVML's power reading, unless the energy counter
+/// shows that reading is stale — more than twice the counter's average plus
+/// 20 W — and then the counter's average.
+///
+/// Driver 610.91 on an RTX 5080 Laptop GPU answers every other power read of
+/// the idle, Optimus-parked GPU with a figure left over from its last wake,
+/// decaying from ~550 W over many minutes (139.5, 139.2, 139.0 W, one per
+/// second), while its energy counter climbs at 18–26 W. Where the two agree, as
+/// on every working card, the reading is shown unchanged.
+fn board_power_w(reported_w: f64, energy_w: Option<f64>) -> f64 {
+    match energy_w {
+        Some(e) if reported_w > 2.0 * e + 20.0 => {
+            note_implausible(Implausible::StalePower, reported_w, 2.0 * e + 20.0);
+            e
+        }
+        _ => reported_w,
+    }
+}
+
+/// The kinds of NVML reading that are not shown as read.
+#[derive(Clone, Copy)]
+enum Implausible {
+    /// A graphics clock over its ceiling: shown as unavailable.
+    Clock,
+    /// A board power over its ceiling: shown as unavailable.
+    Power,
+    /// A board power the energy counter contradicts: the counter's average is shown.
+    StalePower,
+}
+
+/// One log line per kind and session the first time a reading is not shown
+/// as read, so a missing or replaced value can be traced to the driver.
+fn note_implausible(kind: Implausible, value: f64, limit: f64) {
+    use std::sync::atomic::AtomicBool;
+    static NOTED: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    let (i, what, then) = match kind {
+        Implausible::Clock => (0, "graphics clock", "shown as unavailable"),
+        Implausible::Power => (1, "board power", "shown as unavailable"),
+        Implausible::StalePower => (2, "board power", "the energy counter's average is shown"),
+    };
+    if !NOTED[i].swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            "NVML reported an implausible {what} ({value:.0}, limit {limit:.0}); {then}"
+        );
+    }
+}
+
 /// Highest attainable graphics clock (MHz). Prefers `max_clock_info`, which is
 /// reliable on all NVIDIA GPUs including Ada (RTX 40-series) where the
 /// `supported_graphics_clocks` enumeration returns `NotSupported`. Falls back to
@@ -734,9 +846,13 @@ fn build_gpu_info() -> GpuOcInfo {
         info.name = st.name;
         info.driver_version = st.driver_version;
 
-        info.graphics_clock = device.clock_info(Clock::Graphics).unwrap_or(0);
+        // Graphics and SM clocks are checked against their ceiling once the V/F
+        // offset in effect is known (below). The memory clock has no ceiling:
+        // NVML adds a memory offset to it 1:1 (a +1100 MHz 4090 reads 11601 MHz
+        // against a 10501 MHz maximum).
+        let raw_graphics_clock = device.clock_info(Clock::Graphics).unwrap_or(0);
         info.mem_clock = device.clock_info(Clock::Memory).unwrap_or(0);
-        info.sm_clock = device.clock_info(Clock::SM).unwrap_or(0);
+        let raw_sm_clock = device.clock_info(Clock::SM).unwrap_or(0);
 
         // Keep the failure visible: a zeroed field is only trustworthy when the
         // matching `*_valid` flag is set (see `GpuOcInfo::temp_valid`).
@@ -748,12 +864,16 @@ fn build_gpu_info() -> GpuOcInfo {
             Err(_) => info.temperature = 0,
         }
 
-        match device.power_usage() {
-            Ok(mw) => {
-                info.power_usage_w = mw_to_w(mw);
+        let energy_w = energy_power_w(device);
+        match device
+            .power_usage()
+            .map(|mw| board_power_w(mw_to_w(mw), energy_w))
+        {
+            Ok(w) if plausible_power_w(w, &st.power_range) => {
+                info.power_usage_w = w;
                 info.power_valid = true;
             }
-            Err(_) => info.power_usage_w = 0.0,
+            _ => info.power_usage_w = 0.0,
         }
 
         // Power limit + constraints. `supports_power_limit` is true only if both the
@@ -797,6 +917,9 @@ fn build_gpu_info() -> GpuOcInfo {
         info.core_offset_max_mhz = c_hi;
         info.mem_offset_min_mhz = m_lo;
         info.mem_offset_max_mhz = m_hi;
+        // Largest V/F offset in effect, from the live curve (any tool's offset
+        // shows there); the top of the offset range when the curve is unreadable.
+        let mut top_core_offset_mhz = c_hi;
         if info.supports_clock_offset {
             if let Some(mv) = crate::nvapi_oc::current_voltage_mv() {
                 info.core_voltage_mv = mv;
@@ -809,7 +932,15 @@ fn build_gpu_info() -> GpuOcInfo {
             info.voltage_cap_max_mv = vf.cap_max_mv;
             info.voltage_boost_pct = vf.voltage_boost_pct;
             info.active_voltage_cap_mv = vf.active_voltage_cap_mv;
+            if vf.supported {
+                if let Some(top) = vf.points.iter().map(|p| p.delta_mhz).max() {
+                    top_core_offset_mhz = top;
+                }
+            }
         }
+        let clock_ceiling = core_clock_ceiling(st.max_graphics_clock, top_core_offset_mhz);
+        info.graphics_clock = plausible_clock(raw_graphics_clock, clock_ceiling);
+        info.sm_clock = plausible_clock(raw_sm_clock, clock_ceiling);
 
         // Temp limit (thermal target). On consumer GeForce the GPU_MAX threshold is
         // NOT settable via NVML, but the ACOUSTIC_CURR threshold IS — it's the
@@ -1168,5 +1299,108 @@ mod apply_result_tests {
         assert!(json.contains("\"voltageBoostPct\":25"));
         let roundtrip: GpuOcSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(roundtrip, with_uv);
+    }
+}
+
+#[cfg(test)]
+mod plausibility_tests {
+    use super::{board_power_w, core_clock_ceiling, plausible_clock, plausible_power_w};
+
+    /// Readings from the laptop's driver, one second apart: every other power
+    /// read is the stale decaying figure, while the energy counter averages 18–26 W.
+    #[test]
+    fn stale_power_gives_way_to_the_energy_counter() {
+        for (reported, energy) in [(139.5, 19.4), (139.2, 18.5), (138.0, 18.6)] {
+            assert_eq!(board_power_w(reported, Some(energy)), energy, "{reported} W");
+        }
+        // The fresh reads stay as reported.
+        for (reported, energy) in [(34.2, 24.6), (34.2, 26.3), (30.2, 24.0)] {
+            assert_eq!(board_power_w(reported, Some(energy)), reported, "{reported} W");
+        }
+    }
+
+    /// Where the reading and the counter agree, or the counter is missing, the
+    /// reading is shown unchanged; a load step inside one second is no reason to
+    /// replace it either.
+    #[test]
+    fn a_working_cards_power_reading_is_never_replaced() {
+        for (reported, energy) in [(59.43, Some(58.0)), (450.0, Some(440.0)), (600.0, Some(310.0)), (25.0, Some(20.0))] {
+            assert_eq!(board_power_w(reported, energy), reported, "{reported} W");
+        }
+        assert_eq!(board_power_w(539.0, None), 539.0);
+    }
+
+    /// RTX 5080 Laptop GPU, driver 610.91: rated 3090 MHz, no offset. The
+    /// faulty readings are ones `nvidia-smi` printed at 0 % load in P4.
+    #[test]
+    fn laptop_driver_garbage_clocks_are_dropped_real_ones_kept() {
+        let ceiling = core_clock_ceiling(3090, 0);
+        assert_eq!(ceiling, Some(3283));
+        for bad in [36_097, 22_679, 7387, 6825, 5565, 4575, 4012, 3547, 3330] {
+            assert_eq!(plausible_clock(bad, ceiling), 0, "{bad} MHz");
+        }
+        for good in [0, 180, 990, 1837, 2400, 3090] {
+            assert_eq!(plausible_clock(good, ceiling), good, "{good} MHz");
+        }
+    }
+
+    /// RTX 4090 desktop: rated 3150 MHz, run with a +160 MHz core offset.
+    /// Every clock it can reach, offset included, stays shown.
+    #[test]
+    fn desktop_overclocked_clocks_are_never_dropped() {
+        let ceiling = core_clock_ceiling(3150, 160);
+        assert_eq!(ceiling, Some(3506));
+        for good in [210, 2610, 2900, 3150, 3310] {
+            assert_eq!(plausible_clock(good, ceiling), good, "{good} MHz");
+        }
+        // The whole offset range on top of the maximum is still allowed.
+        let full = core_clock_ceiling(3150, 1000).unwrap();
+        assert!(full >= 4150);
+        // A negative offset never lowers the ceiling below the rated maximum.
+        assert_eq!(core_clock_ceiling(3150, -500), core_clock_ceiling(3150, 0));
+    }
+
+    #[test]
+    fn unknown_maximum_filters_nothing() {
+        assert_eq!(core_clock_ceiling(0, 0), None);
+        assert_eq!(plausible_clock(36_097, None), 36_097);
+    }
+
+    #[test]
+    fn board_power_over_one_and_a_half_limits_is_dropped() {
+        let laptop = Ok((5.0, 130.0));
+        for bad in [539.0, 355.49, 344.88, 196.0] {
+            assert!(!plausible_power_w(bad, &laptop), "{bad} W");
+        }
+        for good in [0.0, 28.31, 94.0, 130.0, 160.0, 195.0] {
+            assert!(plausible_power_w(good, &laptop), "{good} W");
+        }
+        let desktop = Ok((150.0, 600.0));
+        for good in [59.43, 450.0, 600.0, 650.0, 900.0] {
+            assert!(plausible_power_w(good, &desktop), "{good} W");
+        }
+        // No readable limit: nothing to compare against, the reading stands.
+        assert!(plausible_power_w(539.0, &Err(true)));
+        assert!(plausible_power_w(539.0, &Ok((0.0, 0.0))));
+    }
+
+    /// The real snapshot path on this machine's GPU at the app's 1 Hz rate:
+    /// `cargo test -p corepilot-core --lib gpu::plausibility_tests::live -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live() {
+        for _ in 0..15 {
+            let info = super::build_gpu_info();
+            let mhz = |v: u32| if v > 0 { format!("{v} MHz") } else { "—".into() };
+            println!(
+                "shown: core {}, mem {}, power {}, temp {} °C, load {} %",
+                mhz(info.graphics_clock),
+                mhz(info.mem_clock),
+                if info.power_valid { format!("{:.1} W", info.power_usage_w) } else { "—".into() },
+                info.temperature,
+                info.utilization_gpu,
+            );
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
     }
 }
